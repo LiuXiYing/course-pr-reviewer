@@ -41,5 +41,9 @@ class ContentConflict(ReviewSystemError):
     """A write lost an optimistic-concurrency race and must be retried."""
 
 
+class TransientGitHubError(ReviewSystemError):
+    """GitHub returned a transient server error for an API request."""
+
+
 class GradeStoreError(ReviewSystemError):
     """The ``grades`` branch could not be read or written reliably."""

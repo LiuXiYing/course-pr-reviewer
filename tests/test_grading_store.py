@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import shutil
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from course_pr_reviewer.exceptions import ContentConflict, GradeStoreError
 from course_pr_reviewer.grading.store import (
@@ -15,6 +18,7 @@ from course_pr_reviewer.grading.store import (
     GitHubContentsStore,
     LocalDirStore,
 )
+from course_pr_reviewer.snapshot import GitHubClient
 
 
 class LocalStoreTests(unittest.TestCase):
@@ -208,6 +212,73 @@ class GitHubStoreTests(unittest.TestCase):
         raw = self.client.files["receipts/Lab1/a.json"]
         self.assertEqual(json.loads(raw), payload)
         self.assertTrue(raw.endswith("\n"))
+
+
+@patch("course_pr_reviewer.snapshot.urllib.request.urlopen")
+class GitHubWriteRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.sleep = Mock()
+        self.store = GitHubContentsStore(
+            GitHubClient("test-token"), "teacher/course", sleep=self.sleep
+        )
+        self.path = "claims/Lab11/student.json"
+
+    @staticmethod
+    def _response(status, body):
+        response = io.BytesIO(json.dumps(body).encode("utf-8"))
+        response.status = status
+        return response
+
+    def _error(self, status):
+        error = urllib.error.HTTPError("https://api.github.com/", status, "", {}, None)
+        self.addCleanup(error.close)
+        return error
+
+    def test_502_retries_with_a_fresh_sha(self, urlopen):
+        urlopen.side_effect = [
+            self._error(404),
+            self._error(502),
+            self._response(200, {"sha": "a" * 40}),
+            self._response(200, {}),
+        ]
+
+        self.store.write_text(self.path, "{}", "msg")
+
+        requests = [call.args[0] for call in urlopen.call_args_list]
+        self.assertEqual([request.method for request in requests], ["GET", "PUT", "GET", "PUT"])
+        self.assertNotIn("sha", json.loads(requests[1].data))
+        self.assertEqual(json.loads(requests[3].data)["sha"], "a" * 40)
+        self.sleep.assert_called_once_with(1)
+
+    def test_502_after_commit_does_not_send_another_put(self, urlopen):
+        urlopen.side_effect = [
+            self._error(404),
+            self._error(502),
+            self._response(200, {"sha": "9e26dfeeb6e641a33dae4961196235bdb965b21b"}),
+        ]
+
+        self.store.write_text(self.path, "{}", "msg")
+
+        self.assertEqual(urlopen.call_count, 3)
+        self.sleep.assert_called_once_with(1)
+
+    def test_persistent_502_is_bounded(self, urlopen):
+        urlopen.side_effect = [
+            error for _ in range(4) for error in (self._error(404), self._error(502))
+        ]
+
+        with self.assertRaisesRegex(GradeStoreError, "已尝试 4 次.*HTTP 502"):
+            self.store.write_text(self.path, "{}", "msg")
+
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [1, 2, 4])
+
+    def test_permission_error_is_not_retried(self, urlopen):
+        urlopen.side_effect = [self._error(404), self._error(403)]
+
+        with self.assertRaisesRegex(GradeStoreError, "HTTP 403"):
+            self.store.write_text(self.path, "{}", "msg")
+
+        self.sleep.assert_not_called()
 
 
 if __name__ == "__main__":

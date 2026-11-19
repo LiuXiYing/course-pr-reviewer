@@ -18,12 +18,18 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
-from ..exceptions import ContentConflict, GradeStoreError, ReviewSystemError
+from ..exceptions import (
+    ContentConflict,
+    GradeStoreError,
+    ReviewSystemError,
+    TransientGitHubError,
+)
 from ..snapshot import GitHubClient
 from . import records
 
@@ -235,33 +241,40 @@ class GitHubContentsStore:
         return None
 
     def write_text(self, path: str, content: str, message: str) -> None:
-        _safe_path(path)
-        payload = base64.b64encode(content.encode("utf-8")).decode("ascii")
-        last_error: Exception | None = None
+        contents_path = self._contents_path(path)
+        content_bytes = content.encode("utf-8")
+        payload = base64.b64encode(content_bytes).decode("ascii")
+        blob_header = f"blob {len(content_bytes)}\0".encode("ascii")
+        desired_sha = hashlib.sha1(
+            blob_header + content_bytes, usedforsecurity=False
+        ).hexdigest()
+        last_error: ContentConflict | TransientGitHubError | None = None
         for attempt in range(1, WRITE_ATTEMPTS + 1):
-            sha = self._current_sha(path)
-            body: dict[str, Any] = {
-                "message": message,
-                "content": payload,
-                "branch": self.branch,
-            }
-            if sha:
-                body["sha"] = sha
             try:
-                self.github.put_json(self._contents_path(path), body)
+                sha = self._current_sha(path)
+                # GitHub may have committed the file before returning a 5xx.
+                if attempt > 1 and sha == desired_sha:
+                    return
+                body = {"message": message, "content": payload, "branch": self.branch}
+                if sha:
+                    body["sha"] = sha
+                self.github.put_json(contents_path, body)
                 return
-            except ContentConflict as exc:
+            except (ContentConflict, TransientGitHubError) as exc:
                 last_error = exc
                 if attempt < WRITE_ATTEMPTS:
                     self._sleep(min(2 ** attempt * 0.5, 8))
-                    continue
             except ReviewSystemError as exc:
                 raise GradeStoreError(
                     f"无法写入 {path}（{self.branch} 分支）：{exc}"
                 ) from exc
+        if isinstance(last_error, ContentConflict):
+            raise GradeStoreError(
+                f"写入 {path} 连续 {WRITE_ATTEMPTS} 次冲突，请稍后由对账任务重试：{last_error}"
+            ) from last_error
         raise GradeStoreError(
-            f"写入 {path} 连续 {WRITE_ATTEMPTS} 次冲突，请稍后由对账任务重试：{last_error}"
-        )
+            f"无法写入 {path}（{self.branch} 分支），已尝试 {WRITE_ATTEMPTS} 次：{last_error}"
+        ) from last_error
 
     def delete(self, path: str, message: str) -> None:
         sha = self._current_sha(path)
