@@ -604,6 +604,8 @@ class GlmAIReviewerTests(unittest.TestCase):
         context = json.loads(system.split("可信时间基准（由审核器提供）：\n")[1].split("\n")[0])
         self.assertEqual(context["current_year"], 2026)
         self.assertEqual(context["current_date"], "2026-09-11")
+        self.assertNotIn("assignment_deadline_local", context)
+        self.assertIn("严禁以提交时间晚于截止时间、超期、迟交为由判定 FAIL 或提出问题", system)
         self.assertNotIn("当前日期是 2000", system)
         self.assertIn("当前日期是 2000", request["messages"][1]["content"])
 

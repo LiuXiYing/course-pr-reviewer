@@ -238,6 +238,8 @@ class GlmVisionReviewerTests(unittest.TestCase):
         self.assertEqual(context["current_year"], 2026)
         self.assertEqual(context["timezone"], "Asia/Shanghai")
         self.assertEqual(context["head_pushed_at_utc"], snapshot.event_at.isoformat())
+        self.assertNotIn("assignment_deadline_local", context)
+        self.assertIn("严禁以提交时间晚于截止时间、超期、迟交为由判定 FAIL 或提出问题", system)
 
     def test_vision_stage_uses_vision_review_points_when_configured(self):
         data = copy.deepcopy(self.course.data)

@@ -323,7 +323,12 @@ def add_ai_feedback(
                     "role": "system",
                     "content": (
                         SYSTEM_PROMPT
-                        + review_time_prompt(course, snapshot, result.metadata.get("assignment_id"))
+                        + review_time_prompt(
+                            course,
+                            snapshot,
+                            result.metadata.get("assignment_id"),
+                            include_deadline=True,
+                        )
                         + "JSON Schema: " + json.dumps(feedback_schema())
                     ),
                 },

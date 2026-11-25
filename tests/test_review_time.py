@@ -36,7 +36,17 @@ class ReviewTimeTests(unittest.TestCase):
         self.assertEqual(context["head_pushed_at_local"], "2026-09-10T10:00:00+08:00")
         prompt = review_time_prompt(self.course, self.snapshot, "Lab1")
         provided = json.loads(prompt.split("\n")[2])
-        self.assertEqual(provided, context)
+        expected_without_deadline = {
+            k: v for k, v in context.items() if k != "assignment_deadline_local"
+        }
+        self.assertEqual(provided, expected_without_deadline)
+        self.assertNotIn("assignment_deadline_local", provided)
+        self.assertIn("严禁以提交时间晚于截止时间、超期、迟交为由判定 FAIL 或提出问题", prompt)
+        self.assertIn("作业模板中的截止时间文字不属于内容审核依据", prompt)
+        prompt_with_deadline = review_time_prompt(
+            self.course, self.snapshot, "Lab1", include_deadline=True
+        )
+        self.assertEqual(json.loads(prompt_with_deadline.split("\n")[2]), context)
 
     def test_year_rollover_uses_the_course_timezone_without_a_hardcoded_year(self):
         snapshot = replace(
