@@ -9,7 +9,12 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
-from course_pr_reviewer.exceptions import ContentLimitExceeded, ReviewSystemError
+from course_pr_reviewer.exceptions import (
+    ContentConflict,
+    ContentLimitExceeded,
+    MergeConflictError,
+    ReviewSystemError,
+)
 from course_pr_reviewer.snapshot import GitHubClient, load_snapshot, snapshot_from_dict
 
 
@@ -229,6 +234,107 @@ class SnapshotTests(unittest.TestCase):
                 load_snapshot(
                     directory, github_token="token", repository="teacher/course"
                 )
+
+    def test_snapshot_parses_mergeability_and_detects_conflict(self):
+        data = valid_snapshot()
+        self.assertFalse(snapshot_from_dict(data).has_merge_conflict)
+
+        dirty = {
+            **data,
+            "base_ref": "main",
+            "mergeable": False,
+            "mergeable_state": "dirty",
+        }
+        snapshot = snapshot_from_dict(dirty)
+        self.assertEqual(snapshot.base_ref, "main")
+        self.assertFalse(snapshot.mergeable)
+        self.assertEqual(snapshot.mergeable_state, "dirty")
+        self.assertTrue(snapshot.has_merge_conflict)
+
+        dirty_state_only = {**data, "mergeable_state": "DIRTY"}
+        self.assertTrue(snapshot_from_dict(dirty_state_only).has_merge_conflict)
+
+        for invalid in ("yes", 1):
+            with self.subTest(mergeable=invalid), self.assertRaisesRegex(
+                ReviewSystemError, "mergeable"
+            ):
+                snapshot_from_dict({**data, "mergeable": invalid})
+
+    @patch("course_pr_reviewer.snapshot.time.sleep")
+    @patch("course_pr_reviewer.snapshot.GitHubClient.changed_files", return_value=[])
+    @patch("course_pr_reviewer.snapshot.GitHubClient.pull_request")
+    def test_load_snapshot_polls_briefly_until_mergeable_is_computed(
+        self, pull_request, changed_files, sleep
+    ):
+        pull_request.side_effect = [
+            {
+                "title": "[2023010102刘西莹]Lab1作业提交",
+                "state": "open",
+                "merged": False,
+                "mergeable": None,
+                "mergeable_state": "unknown",
+                "user": {"login": "example-user"},
+                "head": {"sha": "a" * 40},
+                "base": {"sha": "c" * 40, "ref": "main"},
+            },
+            {
+                "title": "[2023010102刘西莹]Lab1作业提交",
+                "state": "open",
+                "merged": False,
+                "mergeable": False,
+                "mergeable_state": "dirty",
+                "user": {"login": "example-user"},
+                "head": {"sha": "a" * 40},
+                "base": {"sha": "c" * 40, "ref": "main"},
+            },
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            event = {
+                "repository": "teacher/course",
+                "number": 7,
+                "title": "[2023010102刘西莹]Lab1作业提交",
+                "head_sha": "a" * 40,
+                "event_at": "2026-09-01T12:00:00+08:00",
+            }
+            (Path(directory) / "event.json").write_text(
+                json.dumps(event), encoding="utf-8"
+            )
+            snapshot = load_snapshot(
+                directory, github_token="token", repository="teacher/course"
+            )
+        self.assertTrue(snapshot.has_merge_conflict)
+        self.assertEqual(snapshot.base_ref, "main")
+        self.assertEqual(pull_request.call_count, 2)
+        sleep.assert_called_once()
+
+    @patch("course_pr_reviewer.snapshot.urllib.request.urlopen")
+    def test_merge_endpoint_405_conflict_raises_merge_conflict_error(self, urlopen):
+        urlopen.side_effect = urllib.error.HTTPError(
+            "https://api.github.com/repos/teacher/course/pulls/7/merge",
+            405,
+            "Method Not Allowed",
+            {},
+            io.BytesIO(b'{"message":"Pull Request has merge conflicts","status":"405"}'),
+        )
+        client = GitHubClient("token")
+        with self.assertRaises(MergeConflictError):
+            client.put_json(
+                "/repos/teacher/course/pulls/7/merge",
+                {"sha": "a" * 40, "merge_method": "merge"},
+            )
+
+        urlopen.side_effect = urllib.error.HTTPError(
+            "https://api.github.com/repos/teacher/course/contents/receipts/Lab1.json",
+            409,
+            "Conflict",
+            {},
+            io.BytesIO(b'{"message":"sha does not match"}'),
+        )
+        with self.assertRaises(ContentConflict):
+            client.put_json(
+                "/repos/teacher/course/contents/receipts/Lab1.json",
+                {"message": "update", "content": ""},
+            )
 
 
 if __name__ == "__main__":

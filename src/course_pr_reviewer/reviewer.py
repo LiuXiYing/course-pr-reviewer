@@ -529,6 +529,29 @@ def review_pull_request(
             metadata=metadata,
         )
 
+    if snapshot.has_merge_conflict:
+        target_branch = snapshot.base_ref or "main"
+        return _attach_late(
+            ReviewResult(
+                decision=Decision.FAIL,
+                summary=(
+                    f"当前 PR 与目标分支 `{target_branch}` 存在合并冲突，无法自动合并；"
+                    "已暂停后续内容审核。"
+                ),
+                issues=(
+                    _issue(
+                        ReasonCode.MERGE_CONFLICT,
+                        f"当前 PR 与目标分支 `{target_branch}` 存在合并冲突"
+                        "（常见原因：未基于最新主分支创建分支，或此前提交历史中删改过同名文件）。"
+                        f"请先在本地同步最新的 `{target_branch}` 分支并解决冲突，"
+                        "确认保留本次作业文件后重新提交推送。",
+                    ),
+                ),
+                metadata=metadata,
+            ),
+            _deadline_issues(True),
+        )
+
     expected_dir = course.expected_submission_dir(student, assignment_id)
     expected_prefix = expected_dir + "/"
     canonical_expected_prefix = canonical_filename(expected_prefix)

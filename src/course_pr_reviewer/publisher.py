@@ -13,7 +13,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from .config import CourseConfiguration
-from .exceptions import GradeStoreError, ReviewSystemError
+from .exceptions import GradeStoreError, MergeConflictError, ReviewSystemError
 from .feedback import validate_feedback
 from .grading import records
 from .grading.summary import semester_summary
@@ -44,6 +44,72 @@ def _is_merged_duplicate(result: dict[str, Any]) -> bool:
     return ReasonCode.ALREADY_MERGED_CLOSE_REQUIRED.value in result.get(
         "reason_codes", []
     )
+
+
+def _has_merge_conflict(pr: dict[str, Any]) -> bool:
+    return pr.get("mergeable") is False or (
+        str(pr.get("mergeable_state") or "").casefold() == "dirty"
+    )
+
+
+def _merge_conflict_result(
+    result: dict[str, Any], pr: dict[str, Any]
+) -> dict[str, Any]:
+    """Turn an unmergeable PASS into a clear student-facing conflict notice."""
+    base = pr.get("base")
+    target_branch = (
+        base.get("ref").strip()
+        if isinstance(base, dict)
+        and isinstance(base.get("ref"), str)
+        and base.get("ref").strip()
+        else "main"
+    )
+    metadata = dict(result.get("metadata", {}))
+    metadata["ai_feedback"] = {
+        "status": "generated",
+        "source": "rules",
+        "content": {
+            "summary": (
+                f"作业内容已通过审核，但当前 PR 与目标分支 `{target_branch}` 存在合并冲突，"
+                "因此未能自动合并，也尚未完成成绩确认。"
+            ),
+            "groups": [
+                {
+                    "title": "PR 存在合并冲突，需要同步目标分支后重新推送",
+                    "issue_numbers": [1],
+                    "explanation": (
+                        "自动合并前 GitHub 检测到本 PR 与目标分支存在文件冲突，无法直接合并。"
+                        "本 PR 目前仍处于未合并状态。"
+                    ),
+                    "suggestions": [
+                        f"在本地切回当前 PR 分支，拉取并合并主仓库最新的 `{target_branch}` 分支。",
+                        "遇到冲突提示时，核对并明确保留本次作业的正确文件，不要误删作业内容。",
+                        "完成合并提交后重新推送到当前 PR 分支，系统会自动重新审核并合并。",
+                    ],
+                }
+            ],
+        },
+    }
+    return {
+        **result,
+        "decision": Decision.FAIL.value,
+        "summary": (
+            f"作业内容审核已通过，但当前 PR 与目标分支 `{target_branch}` 存在合并冲突，"
+            "无法自动合并。"
+        ),
+        "reason_codes": [ReasonCode.MERGE_CONFLICT.value],
+        "issues": [
+            {
+                "code": ReasonCode.MERGE_CONFLICT.value,
+                "message": (
+                    f"当前 PR 与目标分支 `{target_branch}` 存在合并冲突，GitHub 拒绝自动合并。"
+                    f"请先在本地同步最新的 `{target_branch}` 分支并解决冲突，"
+                    "确认保留本次作业文件后重新提交推送。"
+                ),
+            }
+        ],
+        "metadata": metadata,
+    }
 
 
 def _heading(result: dict[str, Any], decision: Decision) -> str:
@@ -602,29 +668,53 @@ class GitHubResultPublisher:
         comment_id: int | None = None
         grading = self._grading(result) if course.grading_enabled else None
         receipt_status: str | None = None
+        pre_merge_conflict = (
+            result["decision"] == Decision.PASS.value
+            and course.feature_enabled("auto_merge")
+            and not close_requested
+            and _has_merge_conflict(pr)
+        )
         if grading is not None:
             # 累计得分率先算好放进评论：读的是 grades 分支已有收据 + 本次成绩，
             # 失败只影响这一段，不阻塞审核与合并。
+            extra = (
+                None
+                if pre_merge_conflict
+                else {
+                    "assignment_id": result["metadata"].get("assignment_id"),
+                    **{
+                        key: grading.get(key)
+                        for key in (
+                            "mode",
+                            "awarded_points",
+                            "max_points",
+                            "time_status",
+                        )
+                    },
+                }
+            )
             try:
                 grading["semester"] = semester_summary(
                     self.grade_store,
                     course,
                     str(result["metadata"].get("student_id", "")),
-                    extra={
-                        "assignment_id": result["metadata"].get("assignment_id"),
-                        **{
-                            key: grading.get(key)
-                            for key in (
-                                "mode",
-                                "awarded_points",
-                                "max_points",
-                                "time_status",
-                            )
-                        },
-                    },
+                    extra=extra,
                 )
             except Exception as exc:  # noqa: BLE001 - 只是附注，不影响判定
                 grading["semester_error"] = type(exc).__name__
+        if pre_merge_conflict:
+            conflict_result = _merge_conflict_result(result, pr)
+            if course.feature_enabled("comment_review"):
+                comment_id = self._create_comment(
+                    repository, number, render_comment(conflict_result)
+                )
+                commented = comment_id is not None
+            return PublicationOutcome(
+                commented=commented,
+                merged=False,
+                skipped="merge_conflict",
+            )
+
         if (
             grading is not None
             and result["decision"] == Decision.PASS.value
@@ -668,13 +758,50 @@ class GitHubResultPublisher:
                 return PublicationOutcome(commented=commented, skipped="head_changed")
             if latest.get("state") != "open":
                 return PublicationOutcome(commented=commented, skipped="pr_not_open")
-            response = self.merge_github.put_json(
-                f"/repos/{repo}/pulls/{number}/merge",
-                {
-                    "sha": head_sha,
-                    "merge_method": course.data["course"].get("merge_method", "merge"),
-                },
-            )
+            if _has_merge_conflict(latest):
+                conflict_result = _merge_conflict_result(result, latest)
+                if comment_id is not None:
+                    self._update_comment(
+                        repository, comment_id, render_comment(conflict_result)
+                    )
+                elif course.feature_enabled("comment_review"):
+                    comment_id = self._create_comment(
+                        repository, number, render_comment(conflict_result)
+                    )
+                    commented = comment_id is not None
+                return PublicationOutcome(
+                    commented=commented,
+                    merged=False,
+                    skipped="merge_conflict",
+                    receipt_status=receipt_status,
+                )
+            try:
+                response = self.merge_github.put_json(
+                    f"/repos/{repo}/pulls/{number}/merge",
+                    {
+                        "sha": head_sha,
+                        "merge_method": course.data["course"].get(
+                            "merge_method", "merge"
+                        ),
+                    },
+                )
+            except MergeConflictError:
+                conflict_result = _merge_conflict_result(result, latest)
+                if comment_id is not None:
+                    self._update_comment(
+                        repository, comment_id, render_comment(conflict_result)
+                    )
+                elif course.feature_enabled("comment_review"):
+                    comment_id = self._create_comment(
+                        repository, number, render_comment(conflict_result)
+                    )
+                    commented = comment_id is not None
+                return PublicationOutcome(
+                    commented=commented,
+                    merged=False,
+                    skipped="merge_conflict",
+                    receipt_status=receipt_status,
+                )
             if not isinstance(response, dict) or response.get("merged") is not True:
                 message = (
                     response.get("message", "GitHub 未确认合并成功")

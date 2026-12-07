@@ -118,6 +118,36 @@ def _title_feedback(result: ReviewResult) -> dict[str, Any] | None:
     return {"status": "generated", "source": "rules", "content": content}
 
 
+def _merge_conflict_feedback(result: ReviewResult) -> dict[str, Any] | None:
+    """Give deterministic, actionable instructions for PR merge conflicts."""
+    if (
+        result.decision is not Decision.FAIL
+        or not result.issues
+        or any(issue.code is not ReasonCode.MERGE_CONFLICT for issue in result.issues)
+    ):
+        return None
+    content = {
+        "summary": "当前 PR 与课程仓库目标分支存在合并冲突，系统无法自动合并，已暂停后续内容审核。",
+        "groups": [
+            {
+                "title": "PR 存在合并冲突，需要先同步目标分支并解决冲突",
+                "issue_numbers": list(range(1, len(result.issues) + 1)),
+                "explanation": (
+                    "GitHub 检测到本 PR 分支与目标分支存在文件冲突（常见原因：未先同步主仓库最新提交再创建分支，"
+                    "或此前分支历史删改过本次作业目录中的同名文件）。在冲突解决前，系统无法自动合并，也不会计入成绩。"
+                ),
+                "suggestions": [
+                    "在本地切回当前 PR 所在分支，拉取并合并课程主仓库最新的默认分支。",
+                    "遇到冲突提示时，核对冲突文件并明确保留本次作业的正确文件，不要误删作业文件，也不要改动旧作业或其他同学的目录。",
+                    "完成合并提交后重新推送到当前 PR 分支；推送后系统会自动重新审核并在通过后自动合并。",
+                ],
+            }
+        ],
+    }
+    validate_feedback(content, len(result.issues))
+    return {"status": "generated", "source": "rules", "content": content}
+
+
 def _service_error_feedback(result: ReviewResult) -> dict[str, Any] | None:
     """Describe recovery truthfully even when the model providers are failing."""
     if result.decision is not Decision.ERROR or not result.issues or any(
@@ -306,7 +336,11 @@ def add_ai_feedback(
 
     feedback: dict[str, Any] = {"status": "unavailable", "reason": "no_provider"}
     try:
-        rule_feedback = _title_feedback(result) or _service_error_feedback(result)
+        rule_feedback = (
+            _title_feedback(result)
+            or _merge_conflict_feedback(result)
+            or _service_error_feedback(result)
+        )
         if rule_feedback is not None:
             return replace(result, metadata={**result.metadata, "ai_feedback": rule_feedback})
         context = json.dumps(

@@ -41,6 +41,10 @@ class ContentConflict(ReviewSystemError):
     """A write lost an optimistic-concurrency race and must be retried."""
 
 
+class MergeConflictError(ReviewSystemError):
+    """GitHub rejected a pull-request merge because of merge conflicts."""
+
+
 class TransientGitHubError(ReviewSystemError):
     """GitHub returned a transient server error for an API request."""
 

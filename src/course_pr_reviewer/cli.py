@@ -489,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
                 roster=roster,
             ).publish(course, result, expected_repository=expected_repository)
             print(json.dumps(outcome.__dict__, ensure_ascii=False, sort_keys=True))
-            return 0
+            return 1 if outcome.skipped == "merge_conflict" else 0
         if args.command == "grade":
             return _grade(args)
         return _review(args.config, args.students, args.metadata_dir, args.result_file)

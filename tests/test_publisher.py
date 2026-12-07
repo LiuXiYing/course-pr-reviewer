@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from course_pr_reviewer.config import CourseConfiguration, load_course_config
-from course_pr_reviewer.exceptions import ReviewSystemError
+from course_pr_reviewer.exceptions import MergeConflictError, ReviewSystemError
 from course_pr_reviewer.models import Decision, Issue, ReasonCode, ReviewResult
 from course_pr_reviewer.publisher import (
     COMMENT_MARKER,
@@ -492,6 +492,54 @@ class PublisherTests(unittest.TestCase):
             path.write_text(json.dumps({"decision": "PASS"}), encoding="utf-8")
             with self.assertRaisesRegex(ReviewSystemError, "Schema"):
                 load_result(path)
+
+    def test_pass_with_conflicting_pr_posts_conflict_notice_instead_of_pass(self):
+        class ConflictingGitHub(FakeGitHub):
+            def pull_request(self, repository, number):
+                return {
+                    **super().pull_request(repository, number),
+                    "mergeable": False,
+                    "mergeable_state": "dirty",
+                    "base": {"ref": "main"},
+                }
+
+        github = ConflictingGitHub()
+        outcome = GitHubResultPublisher(github).publish(
+            self.course,
+            result_dict(),
+            expected_repository="teacher/course",
+        )
+        self.assertTrue(outcome.commented)
+        self.assertFalse(outcome.merged)
+        self.assertEqual(outcome.skipped, "merge_conflict")
+        self.assertEqual(github.put_calls, [])
+        body = github.post_calls[0][1]["body"]
+        self.assertIn("PR 自动审核未通过 ❌", body)
+        self.assertIn("MERGE_CONFLICT", body)
+        self.assertNotIn("PR 自动审核通过 ✅", body)
+
+    def test_merge_api_conflict_race_updates_comment_instead_of_crashing(self):
+        class RaceConflictGitHub(FakeGitHub):
+            def put_json(self, path, body):
+                self.put_calls.append((path, body))
+                raise MergeConflictError(
+                    'GitHub API PUT /repos/teacher/course/pulls/7/merge 返回 HTTP 405：{"message":"Pull Request has merge conflicts"}'
+                )
+
+        github = RaceConflictGitHub()
+        outcome = GitHubResultPublisher(github).publish(
+            self.course,
+            result_dict(),
+            expected_repository="teacher/course",
+        )
+        self.assertTrue(outcome.commented)
+        self.assertFalse(outcome.merged)
+        self.assertEqual(outcome.skipped, "merge_conflict")
+        self.assertEqual(len(github.patch_calls), 1)
+        patch_path, patch_body = github.patch_calls[0]
+        self.assertEqual(patch_path, "/repos/teacher/course/issues/comments/10")
+        self.assertIn("MERGE_CONFLICT", patch_body["body"])
+        self.assertNotIn("PR 自动审核通过 ✅", patch_body["body"])
 
 
 if __name__ == "__main__":

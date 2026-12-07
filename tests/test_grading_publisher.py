@@ -213,6 +213,22 @@ class PublisherReceiptTests(unittest.TestCase):
         files = list((self.root / "receipts" / "Lab1").iterdir())
         self.assertEqual(len(files), 1)
 
+    def test_conflicting_pr_writes_no_pending_receipt_and_warns_student(self):
+        client = FakeClient(open_pr(mergeable=False, mergeable_state="dirty"))
+        outcome = self.publisher(client).publish(
+            self.course, result(), expected_repository="teacher/course"
+        )
+        self.assertTrue(outcome.commented)
+        self.assertFalse(outcome.merged)
+        self.assertEqual(outcome.skipped, "merge_conflict")
+        self.assertIsNone(outcome.receipt_status)
+        self.assertEqual(client.merges, [])
+        self.assertIsNone(self.store.read_json(records.receipt_path("Lab1", "2023010102")))
+        self.assertEqual(len(client.comments), 1)
+        self.assertIn("MERGE_CONFLICT", client.comments[0])
+        self.assertIn("本次未产生成绩记录", client.comments[0])
+        self.assertNotIn("PR 自动审核通过 ✅", client.comments[0])
+
 
 if __name__ == "__main__":
     unittest.main()

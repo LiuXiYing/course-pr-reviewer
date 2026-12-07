@@ -199,6 +199,7 @@ class FeedbackTests(unittest.TestCase):
             ReasonCode.STALE_HEAD_SHA,
             ReasonCode.TITLE_MISMATCH,
             ReasonCode.ASSIGNMENT_NOT_CONFIGURED,
+            ReasonCode.MERGE_CONFLICT,
             # 重复提交（作业已合并）的结论已经写清楚，不再花模型调用解释。
             ReasonCode.ALREADY_MERGED_CLOSE_REQUIRED,
         }]
@@ -248,6 +249,18 @@ class FeedbackTests(unittest.TestCase):
         body = render_comment(updated.to_dict())
         self.assertIn("未安排后续自动重跑", body)
         self.assertIn("教师", body)
+
+    def test_merge_conflict_produces_rule_guidance_without_calling_a_provider(self):
+        original = self.result(ReasonCode.MERGE_CONFLICT, Decision.FAIL)
+        factory = Mock(side_effect=AssertionError("merge conflict feedback must not call AI"))
+        updated = add_ai_feedback(self.course, self.roster, self.snapshot, original, factory)
+        self.assert_original_preserved(original, updated)
+        self.assertEqual(updated.metadata["ai_feedback"]["source"], "rules")
+        body = render_comment(updated.to_dict())
+        self.assertIn("### 修改建议（规则生成）", body)
+        self.assertIn("合并冲突", body)
+        self.assertIn("`MERGE_CONFLICT`", body)
+        factory.assert_not_called()
         self.assertNotIn("等待系统自动重试", body)
         self.assertNotIn("已通知教师", body)
         factory.assert_not_called()

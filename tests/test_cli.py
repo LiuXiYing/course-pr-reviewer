@@ -249,6 +249,66 @@ class CliTests(unittest.TestCase):
                 )
                 self.assertIn("decision=FAIL", output_path.read_text(encoding="utf-8"))
 
+    def test_publish_returns_exit_code_1_when_skipped_for_merge_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result_path = Path(directory) / "result.json"
+            result_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "decision": "PASS",
+                        "summary": "通过",
+                        "reason_codes": [],
+                        "issues": [],
+                        "metadata": {
+                            "repository": "teacher/course",
+                            "pr_number": 7,
+                            "head_sha": "a" * 40,
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            fake_pr = {
+                "state": "open",
+                "merged": False,
+                "mergeable": False,
+                "mergeable_state": "dirty",
+                "head": {"sha": "a" * 40},
+                "base": {"ref": "main"},
+            }
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GH_TOKEN": "token",
+                        "GITHUB_REPOSITORY": "teacher/course",
+                    },
+                    clear=False,
+                ),
+                patch(
+                    "course_pr_reviewer.snapshot.GitHubClient.pull_request",
+                    return_value=fake_pr,
+                ),
+                patch(
+                    "course_pr_reviewer.snapshot.GitHubClient.post_json",
+                    return_value={"id": 1},
+                ),
+                redirect_stdout(io.StringIO()) as stdout,
+            ):
+                exit_code = main(
+                    [
+                        "publish",
+                        "--config",
+                        str(ROOT / "examples/course-review.yml"),
+                        "--result-file",
+                        str(result_path),
+                    ]
+                )
+            self.assertEqual(exit_code, 1)
+            self.assertIn('"skipped": "merge_conflict"', stdout.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +16,7 @@ from typing import Any
 from .exceptions import (
     ContentConflict,
     ContentLimitExceeded,
+    MergeConflictError,
     ReviewSystemError,
     TransientGitHubError,
 )
@@ -47,6 +49,16 @@ class PullRequestSnapshot:
     # Never load this clock from student files or the serialized PR metadata.
     reviewed_at: dt.datetime = field(default_factory=lambda: dt.datetime.now(dt.UTC))
     base_sha: str | None = None
+    base_ref: str | None = None
+    mergeable: bool | None = None
+    mergeable_state: str | None = None
+
+    @property
+    def has_merge_conflict(self) -> bool:
+        return self.mergeable is False or (
+            isinstance(self.mergeable_state, str)
+            and self.mergeable_state.casefold() == "dirty"
+        )
 
 
 def _aware_datetime(value: str, field: str) -> dt.datetime:
@@ -124,6 +136,17 @@ def snapshot_from_dict(data: dict[str, Any]) -> PullRequestSnapshot:
         not isinstance(base_sha, str) or not SHA_RE.fullmatch(base_sha)
     ):
         raise ReviewSystemError("PR 快照中的 base SHA 无效")
+    base_ref = data.get("base_ref")
+    if base_ref is not None and (not isinstance(base_ref, str) or not base_ref.strip()):
+        raise ReviewSystemError("PR 快照中的 base_ref 无效")
+    mergeable = data.get("mergeable")
+    if mergeable is not None and not isinstance(mergeable, bool):
+        raise ReviewSystemError("PR 快照中的 mergeable 必须是布尔值")
+    mergeable_state = data.get("mergeable_state")
+    if mergeable_state is not None and (
+        not isinstance(mergeable_state, str) or not mergeable_state.strip()
+    ):
+        raise ReviewSystemError("PR 快照中的 mergeable_state 无效")
     number = data.get("number")
     if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
         raise ReviewSystemError("PR 快照中的 number 无效")
@@ -142,6 +165,9 @@ def snapshot_from_dict(data: dict[str, Any]) -> PullRequestSnapshot:
         event_at=_aware_datetime(data.get("event_at"), "event_at"),
         files=tuple(_changed_file(item) for item in raw_files),
         base_sha=base_sha.lower() if base_sha else None,
+        base_ref=base_ref.strip() if base_ref else None,
+        mergeable=mergeable,
+        mergeable_state=mergeable_state.strip().lower() if mergeable_state else None,
     )
 
 
@@ -201,8 +227,22 @@ class GitHubClient:
             suffix = f"：{detail}" if detail else ""
             # 409/422 from the Contents API means the file moved under us; the
             # grade writer retries with a fresh blob SHA instead of forcing.
+            # 405/409 from the PR merge endpoint with conflict wording means
+            # GitHub refused to merge because the PR conflicts with base.
             error_type = ReviewSystemError
-            if exc.code in (409, 422) and method in {"PUT", "DELETE"}:
+            detail_lower = detail.casefold()
+            if (
+                exc.code in (405, 409)
+                and method == "PUT"
+                and path.endswith("/merge")
+                and (
+                    "merge conflict" in detail_lower
+                    or "not mergeable" in detail_lower
+                    or "mergeable" in detail_lower
+                )
+            ):
+                error_type = MergeConflictError
+            elif exc.code in (409, 422) and method in {"PUT", "DELETE"}:
                 error_type = ContentConflict
             elif exc.code in (500, 502, 503, 504):
                 error_type = TransientGitHubError
@@ -378,6 +418,47 @@ class GitHubClient:
         return data["default_branch"]
 
 
+def _refresh_pr_mergeability(
+    client: GitHubClient,
+    repository: str,
+    number: int,
+    pr: dict[str, Any],
+    *,
+    max_attempts: int = 4,
+    delay_seconds: float = 1.5,
+) -> dict[str, Any]:
+    """Poll briefly when GitHub is still computing PR mergeability after a push."""
+    if (
+        pr.get("state") != "open"
+        or pr.get("merged") is True
+        or "mergeable" not in pr
+        or pr.get("mergeable") is not None
+        or str(pr.get("mergeable_state") or "").casefold() == "dirty"
+    ):
+        return pr
+    head_sha = (
+        pr.get("head", {}).get("sha") if isinstance(pr.get("head"), dict) else None
+    )
+    latest = pr
+    for _ in range(max_attempts - 1):
+        time.sleep(delay_seconds)
+        latest = client.pull_request(repository, number)
+        latest_head = (
+            latest.get("head", {}).get("sha")
+            if isinstance(latest.get("head"), dict)
+            else None
+        )
+        if (
+            latest.get("state") != "open"
+            or latest.get("merged") is True
+            or latest.get("mergeable") is not None
+            or str(latest.get("mergeable_state") or "").casefold() == "dirty"
+            or (head_sha and latest_head != head_sha)
+        ):
+            break
+    return latest
+
+
 def load_snapshot(
     metadata_dir: str | Path,
     *,
@@ -422,6 +503,7 @@ def load_snapshot(
 
     client = GitHubClient(github_token or "", api_url=api_url)
     pr = client.pull_request(event_repository, number)
+    pr = _refresh_pr_mergeability(client, event_repository, number, pr)
     files = client.changed_files(event_repository, number)
     if pr.get("title") != captured_title:
         raise ReviewSystemError("PR 标题在信息收集后又发生了更新")
@@ -437,6 +519,14 @@ def load_snapshot(
             "event_at": event_at,
             "files": files,
         }
+        base_ref = pr["base"].get("ref")
+        if isinstance(base_ref, str) and base_ref.strip():
+            snapshot_data["base_ref"] = base_ref
+        if isinstance(pr.get("mergeable"), bool):
+            snapshot_data["mergeable"] = pr["mergeable"]
+        mergeable_state = pr.get("mergeable_state")
+        if isinstance(mergeable_state, str) and mergeable_state.strip():
+            snapshot_data["mergeable_state"] = mergeable_state
     except (KeyError, TypeError) as exc:
         raise ReviewSystemError("GitHub API PR 数据缺少必要字段") from exc
     return snapshot_from_dict(snapshot_data)

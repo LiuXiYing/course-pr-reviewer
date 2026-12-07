@@ -899,6 +899,42 @@ class MergedDuplicateTests(unittest.TestCase):
         self.assertNotIn("late_seconds", result.metadata)
         self.assertTrue(result.metadata["close_pr"])
 
+    def test_merge_conflict_fails_deterministically_before_content_review(self):
+        github = FakeDirectoryGitHub(present=False)
+        ai, vision = self.passing_reviewer(), self.passing_reviewer()
+        for kwargs in (
+            {"mergeable": False, "mergeable_state": "dirty", "base_ref": "main"},
+            {"mergeable": None, "mergeable_state": "dirty", "base_ref": "main"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                result = review_pull_request(
+                    self.course,
+                    self.roster,
+                    self.snapshot(**kwargs),
+                    ai,
+                    vision,
+                    github,
+                )
+                self.assertEqual(result.decision, Decision.FAIL)
+                self.assertEqual(result.reason_codes, ("MERGE_CONFLICT",))
+                self.assertIn("合并冲突", result.summary)
+                self.assertIn("`main`", result.issues[0].message)
+                self.assertNotIn("close_pr", result.metadata)
+        ai.review.assert_not_called()
+        vision.review.assert_not_called()
+
+    def test_already_merged_duplicate_still_takes_precedence_over_merge_conflict(self):
+        github = FakeDirectoryGitHub(present=True)
+        result = review_pull_request(
+            self.course,
+            self.roster,
+            self.snapshot(mergeable=False, mergeable_state="dirty"),
+            github=github,
+        )
+        self.assertEqual(result.decision, Decision.FAIL)
+        self.assertEqual(result.reason_codes, ("ALREADY_MERGED_CLOSE_REQUIRED",))
+        self.assertTrue(result.metadata["close_pr"])
+
 
 if __name__ == "__main__":
     unittest.main()
