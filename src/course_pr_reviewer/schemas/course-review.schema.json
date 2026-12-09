@@ -66,6 +66,7 @@
       "additionalProperties": false,
       "properties": {
         "min_nonempty_lines": {"type": "integer", "minimum": 0, "maximum": 10000},
+        "max_file_bytes": {"type": "integer", "minimum": 1000, "maximum": 104857600},
         "allow_extra_files": {"type": "boolean"},
         "late_close_after_days": {"type": "integer", "minimum": 0, "maximum": 365}
       }
@@ -359,6 +360,7 @@
           "items": {"type": "string", "minLength": 1, "maxLength": 1000}
         },
         "min_nonempty_lines": {"type": "integer", "minimum": 0, "maximum": 10000},
+        "max_file_bytes": {"type": "integer", "minimum": 1000, "maximum": 104857600},
         "allow_extra_files": {"type": "boolean"},
         "ai_review": {"type": "boolean"},
         "ocr_review": {"type": "boolean"},
@@ -368,7 +370,7 @@
           "additionalProperties": false,
           "required": ["mode"],
           "properties": {
-            "mode": {"enum": ["legacy", "tiered"]},
+            "mode": {"enum": ["legacy", "tiered", "strict"]},
             "max_points": {"$ref": "#/$defs/points"}
           }
         }

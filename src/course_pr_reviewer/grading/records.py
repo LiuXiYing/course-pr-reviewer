@@ -219,7 +219,7 @@ def validate_receipt(record: Any) -> dict[str, Any]:
     student_key(str(record["student_id"]))
     if record["record_status"] not in RECORD_STATUSES:
         raise RecordError(f"收据 record_status 无效：{record['record_status']}")
-    if record.get("grading_mode") not in {"legacy", "tiered"}:
+    if record.get("grading_mode") not in {"legacy", "tiered", "strict"}:
         raise RecordError(f"收据 grading_mode 无效：{record.get('grading_mode')}")
     return record
 

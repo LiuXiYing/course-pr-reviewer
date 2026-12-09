@@ -39,7 +39,8 @@ DEFAULT_GRACE_HOURS = 48
 
 MODE_LEGACY = "legacy"
 MODE_TIERED = "tiered"
-GRADING_MODES = (MODE_LEGACY, MODE_TIERED)
+MODE_STRICT = "strict"
+GRADING_MODES = (MODE_LEGACY, MODE_TIERED, MODE_STRICT)
 
 TIME_ON_TIME = "ON_TIME"
 TIME_ON_TIME_CORRECTED = "ON_TIME_CORRECTED"
@@ -290,7 +291,7 @@ def compute_grade(
     due = _aware(deadline, "deadline")
     if final_accept_at is not None:
         final = _aware(final_accept_at, "final_accept_at")
-        if final <= due:
+        if final <= due and mode != MODE_STRICT:
             raise GradingPolicyError("final_accept_at 必须晚于作业 deadline")
     else:
         final = None
@@ -343,6 +344,56 @@ def compute_grade(
             explanation=explanation,
             band_label=None,
             merge_blocked=False,
+            details=base_details,
+        )
+
+    if mode == MODE_STRICT:
+        strict_points: Decimal | None = None
+        if max_points is not None:
+            strict_points = _decimal_points(max_points, "max_points").quantize(
+                POINTS_QUANT, rounding=ROUND_HALF_UP
+            )
+            if strict_points <= 0:
+                raise GradingPolicyError("max_points 必须大于 0")
+        if on_time:
+            time_status = TIME_ON_TIME
+            merge_blocked = False
+            if strict_points is not None:
+                cap_percent = 100
+                awarded = strict_points
+                explanation = (
+                    f"本次提交在截止时间之前，符合严格截止要求，按 100%（{format_points(strict_points)} 分）记录。"
+                )
+            else:
+                cap_percent = None
+                awarded = None
+                explanation = (
+                    "本次提交在截止时间之前，符合严格截止要求，已通过并记录完成情况；"
+                    "具体成绩由教师另行评定。"
+                )
+        else:
+            time_status = TIME_LATE
+            merge_blocked = True
+            cap_percent = 0 if strict_points is not None else None
+            awarded = None
+            explanation = (
+                f"本次提交晚于截止时间 {human_duration(late_seconds)}；"
+                "本作业采用严格截止规则，超时提交不予通过或自动合并。"
+            )
+        return GradeDecision(
+            mode=mode,
+            time_status=time_status,
+            deadline=deadline_text,
+            effective_submission_at=submitted_text,
+            late_seconds=late_seconds,
+            grace_applied=False,
+            cap_percent=cap_percent,
+            max_points=format_points(strict_points),
+            awarded_points=format_points(awarded),
+            policy_version=policy_version,
+            explanation=explanation,
+            band_label=None,
+            merge_blocked=merge_blocked,
             details=base_details,
         )
 

@@ -228,8 +228,8 @@ def build_grades_csv(
         settings = course.assignment_grade_config(assignment_id)
         max_points[assignment_id] = (
             None
-            if settings["mode"] == "legacy"
-            else str(settings["max_points"] or "")
+            if settings["mode"] == "legacy" or not settings["max_points"]
+            else str(settings["max_points"])
         )
 
     header = ["student_id", "github_login"]

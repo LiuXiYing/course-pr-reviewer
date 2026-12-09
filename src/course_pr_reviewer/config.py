@@ -247,9 +247,15 @@ class CourseConfiguration:
         tiered = defaults.get("tiered", {})
         grace = tiered.get("grace", {})
         block = (self.assignment(assignment_id) or {}).get("grading") or {}
+        mode = block.get("mode")
+        max_points = (
+            block.get("max_points")
+            if mode == "strict"
+            else block.get("max_points", defaults.get("max_points"))
+        )
         return {
-            "mode": block.get("mode"),
-            "max_points": block.get("max_points", defaults.get("max_points")),
+            "mode": mode,
+            "max_points": max_points,
             "grace_hours": int(grace.get("hours", 0)) if grace.get("enabled") else 0,
             "grace_enabled": bool(grace.get("enabled", False)),
             "require_substantive_snapshot": bool(

@@ -248,6 +248,16 @@ def _grading_lines(result: dict[str, Any]) -> list[str]:
     details = grading.get("details") if isinstance(grading.get("details"), dict) else {}
     lines = ["", "### 成绩记录", ""]
     if decision != Decision.PASS.value:
+        if grading.get("mode") == "strict":
+            if grading.get("time_status") == "LATE" or grading.get("merge_blocked"):
+                lines.append(
+                    "- 本作业采用严格截止规则，本次提交已超过截止时间，不予通过或自动合并。"
+                )
+            else:
+                lines.append(
+                    "- 本作业采用严格截止规则；请在截止时间前修复上述问题并重新推送，超时提交将不予合并。"
+                )
+            return lines
         cap = grading.get("cap_percent")
         if decision == Decision.FAIL.value and cap is not None:
             lines.extend(
@@ -258,6 +268,28 @@ def _grading_lines(result: dict[str, Any]) -> list[str]:
             )
         else:
             lines.append("- 本次未产生成绩记录，内容审核通过并合并后才会写入成绩。")
+        return lines
+    if grading.get("mode") == "strict":
+        lines.append("- 本作业采用严格截止规则：已在截止时间前通过审核并自动合并。")
+        if details.get("submitted_local"):
+            lines.append(
+                f"- 有效提交时间：{_safe_markdown(details['submitted_local'])}（课程时区）"
+            )
+        if details.get("deadline_local"):
+            lines.append(
+                f"- 截止时间：{_safe_markdown(details['deadline_local'])}（课程时区）"
+            )
+        awarded = grading.get("awarded_points")
+        max_points = grading.get("max_points")
+        if awarded is not None and max_points is not None:
+            lines.append(
+                f"- 本次得分：{_safe_markdown(awarded)} / {_safe_markdown(max_points)}"
+            )
+        else:
+            lines.append("- 评分方式：仅记录按时完成情况，具体成绩由教师另行评定。")
+        lines.append(
+            f"- 记录状态：{_safe_markdown(_receipt_label(grading.get('receipt_status')))}"
+        )
         return lines
     if grading.get("mode") == "legacy":
         lines.append(
@@ -679,7 +711,7 @@ class GitHubResultPublisher:
             # 失败只影响这一段，不阻塞审核与合并。
             extra = (
                 None
-                if pre_merge_conflict
+                if pre_merge_conflict or result["decision"] != Decision.PASS.value
                 else {
                     "assignment_id": result["metadata"].get("assignment_id"),
                     **{

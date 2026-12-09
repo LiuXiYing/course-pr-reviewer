@@ -290,7 +290,7 @@ class GitHubClient:
                 raw = response.read(max_bytes + 1)
                 if len(raw) > max_bytes:
                     raise ContentLimitExceeded(
-                        f"文件大小超过 AI 审核上限 {max_bytes} 字节"
+                        f"文件大小超过上限 {max_bytes} 字节"
                     )
                 return raw
         except urllib.error.HTTPError as exc:

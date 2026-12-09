@@ -206,10 +206,16 @@ class GradingContext:
         decision = self._grade(claim)
         blocking = None
         if decision.merge_blocked:
-            blocking = (
-                "AFTER_FINAL_ACCEPT",
-                "本次提交晚于课程最终收件截止时间，不再计分，也不会自动合并。",
-            )
+            if self.mode == "strict":
+                blocking = (
+                    "DEADLINE_EXCEEDED",
+                    decision.explanation,
+                )
+            else:
+                blocking = (
+                    "AFTER_FINAL_ACCEPT",
+                    "本次提交晚于课程最终收件截止时间，不再计分，也不会自动合并。",
+                )
         return GradingOutcome(
             decision=decision,
             claim_status=claim_status,

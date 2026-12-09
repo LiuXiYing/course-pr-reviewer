@@ -179,7 +179,7 @@ def validate_grading(data: dict[str, Any]) -> dict[str, Any] | None:
             if enabled:
                 raise ConfigurationError(
                     f"{assignment_id} 缺少 grading.mode："
-                    "制度启用后每个作业都必须显式标注 legacy 或 tiered"
+                    "制度启用后每个作业都必须显式标注 legacy、tiered 或 strict"
                 )
             continue
         if not isinstance(block, dict):
@@ -187,7 +187,7 @@ def validate_grading(data: dict[str, Any]) -> dict[str, Any] | None:
         mode = block.get("mode")
         if mode not in GRADING_MODES:
             raise ConfigurationError(
-                f"{assignment_id}.grading.mode 只能是 legacy 或 tiered"
+                f"{assignment_id}.grading.mode 只能是 legacy、tiered 或 strict"
             )
         deadline = _deadline(assignment_id, assignment.get("deadline"))
         if mode == "tiered":
@@ -202,15 +202,32 @@ def validate_grading(data: dict[str, Any]) -> dict[str, Any] | None:
                 raise ConfigurationError(str(exc)) from exc
             if points <= 0:
                 raise ConfigurationError(f"{assignment_id}.grading.max_points 必须大于 0")
+            dry_max_points: Any = block.get("max_points", max_points)
+        elif mode == "strict":
+            if block.get("max_points") is not None:
+                try:
+                    points = _decimal_points(
+                        block["max_points"],
+                        f"{assignment_id}.grading.max_points",
+                    )
+                except GradingPolicyError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+                if points <= 0:
+                    raise ConfigurationError(
+                        f"{assignment_id}.grading.max_points 必须大于 0"
+                    )
+            dry_max_points = block.get("max_points")
         elif block.get("max_points") is not None:
             raise ConfigurationError(
                 f"{assignment_id} 是 legacy 作业，不应配置 grading.max_points"
             )
+        else:
+            dry_max_points = block.get("max_points", max_points)
         # A dry computation proves the assignment can actually be scored.
         try:
             compute_grade(
                 mode=mode,
-                max_points=block.get("max_points", max_points),
+                max_points=dry_max_points,
                 deadline=deadline,
                 effective_submission_at=deadline,
                 grace_hours=int(grace.get("hours", 0)),

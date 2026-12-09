@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import logging
 import re
 import string
+import zipfile
 from pathlib import PurePosixPath
 
 from . import __version__
@@ -227,6 +229,106 @@ def _report_content_issues(
         issues.append(
             _issue(ReasonCode.CONTENT_TOO_SHORT, detail, file=changed.filename)
         )
+    return issues
+
+
+def _format_byte_limit(limit: int) -> str:
+    if limit % (1024 * 1024) == 0:
+        return f"{limit // (1024 * 1024)} MiB"
+    if limit >= 1024 * 1024:
+        return f"{limit / (1024 * 1024):.2f} MiB（{limit} 字节）"
+    if limit % 1024 == 0:
+        return f"{limit // 1024} KiB"
+    return f"{limit} 字节"
+
+
+def _file_size_and_archive_issues(
+    assignment: dict,
+    snapshot: PullRequestSnapshot,
+    expected_prefix: str,
+    github,
+) -> list[Issue]:
+    max_file_bytes = assignment.get("max_file_bytes")
+    issues: list[Issue] = []
+    canonical_prefix = canonical_filename(expected_prefix)
+    for changed in snapshot.files:
+        if changed.status == "removed" or not canonical_filename(
+            changed.filename
+        ).startswith(canonical_prefix):
+            continue
+        relative = changed.filename[len(expected_prefix) :]
+        is_zip = PurePosixPath(changed.filename).suffix.casefold() == ".zip"
+        if max_file_bytes is None and not is_zip:
+            continue
+        limit = int(max_file_bytes) if max_file_bytes is not None else 104_857_600
+        raw: bytes | None = None
+        if changed.content is not None and not is_zip:
+            raw = changed.content.encode("utf-8")
+        elif github is not None:
+            if changed.blob_sha is None:
+                raise ReviewSystemError(
+                    f"无法获取 `{changed.filename}` 的 blob SHA，无法校验文件大小与格式"
+                )
+            try:
+                raw = github.blob_bytes(
+                    snapshot.repository, changed.blob_sha, max_bytes=limit
+                )
+            except ContentLimitExceeded:
+                issues.append(
+                    _issue(
+                        ReasonCode.INVALID_FILE,
+                        f"`{relative}` 文件大小超过本次作业上限（最大 {_format_byte_limit(limit)}），"
+                        "请压缩文件或移除无关内容后重新提交。",
+                        file=changed.filename,
+                    )
+                )
+                continue
+        elif changed.content is not None:
+            raw = changed.content.encode("utf-8")
+        if raw is None:
+            continue
+        if len(raw) > limit:
+            issues.append(
+                _issue(
+                    ReasonCode.INVALID_FILE,
+                    f"`{relative}` 文件大小超过本次作业上限（最大 {_format_byte_limit(limit)}），"
+                    "请压缩文件或移除无关内容后重新提交。",
+                    file=changed.filename,
+                )
+            )
+            continue
+        if len(raw) == 0:
+            issues.append(
+                _issue(
+                    ReasonCode.INVALID_FILE,
+                    f"`{relative}` 是空文件（0 字节），请确认文件完整后重新提交。",
+                    file=changed.filename,
+                )
+            )
+            continue
+        if is_zip:
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                    has_file = any(not info.is_dir() for info in archive.infolist())
+            except (zipfile.BadZipFile, zipfile.LargeZipFile):
+                issues.append(
+                    _issue(
+                        ReasonCode.INVALID_FILE,
+                        f"`{relative}` 不是有效的 ZIP 压缩包（文件损坏或并非标准 `.zip` 格式），"
+                        "请重新打包后提交。",
+                        file=changed.filename,
+                    )
+                )
+                continue
+            if not has_file:
+                issues.append(
+                    _issue(
+                        ReasonCode.INVALID_FILE,
+                        f"`{relative}` 是空压缩包（不包含任何文件），"
+                        "请确认已将所需文件打入压缩包后重新提交。",
+                        file=changed.filename,
+                    )
+                )
     return issues
 
 
@@ -494,8 +596,8 @@ def review_pull_request(
             )
 
     def _deadline_issues(close_allowed: bool) -> list[Issue]:
-        """截止时间结论：启用评分后只在成绩里体现，不再阻止合并。"""
-        if grading_context is not None:
+        """截止时间结论：legacy/tiered 模式只在成绩里体现；strict 或未启用评分时超时即拒绝。"""
+        if grading_context is not None and grading_context.mode != "strict":
             return []
         return _late_deadline_issues(
             course, assignment, snapshot, close_allowed=close_allowed, metadata=metadata
@@ -607,6 +709,17 @@ def review_pull_request(
     issues.extend(
         _report_content_issues(course, assignment, snapshot, expected_prefix, github)
     )
+    try:
+        issues.extend(
+            _file_size_and_archive_issues(assignment, snapshot, expected_prefix, github)
+        )
+    except ReviewSystemError as exc:
+        return ReviewResult(
+            decision=Decision.ERROR,
+            summary="文件大小或压缩包完整性检查未能完成，已暂停自动合并。",
+            issues=(_issue(ReasonCode.SERVICE_ERROR, str(exc)),),
+            metadata=metadata,
+        )
 
     if issues:
         return _attach_late(
@@ -815,9 +928,14 @@ def review_pull_request(
             grading_metadata["workflow_run_id"] = workflow_run_id
         if outcome.blocking_issue is not None:
             code, message = outcome.blocking_issue
+            summary = (
+                "作业内容审核已全部通过，本次提交的唯一问题是晚于截止时间。"
+                if code == ReasonCode.DEADLINE_EXCEEDED.value
+                else "本次提交晚于课程最终收件截止时间，不再计分。"
+            )
             return ReviewResult(
                 decision=Decision.FAIL,
-                summary="本次提交晚于课程最终收件截止时间，不再计分。",
+                summary=summary,
                 issues=(_issue(ReasonCode(code), message),),
                 metadata=metadata,
             )
